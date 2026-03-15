@@ -291,16 +291,15 @@ async fn history_handler(
     let node_clone = node.clone();
 
     let (samples, metrics) =
-    tokio::task::spawn_blocking(move || -> Result<(Vec<Sample>, WindowMetrics)> {
-        let samples = get_history(&db, &node_clone, range_secs, DEFAULT_HISTORY_LIMIT)?;
-        let metrics = metrics_from_samples(&samples);
-        Ok((samples, metrics))
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_else(|| (Vec::new(), WindowMetrics::empty()));
-
+        tokio::task::spawn_blocking(move || -> Result<(Vec<Sample>, WindowMetrics)> {
+            let samples = get_history(&db, &node_clone, range_secs, DEFAULT_HISTORY_LIMIT)?;
+            let metrics = metrics_from_samples(&samples);
+            Ok((samples, metrics))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_else(|| (Vec::new(), WindowMetrics::empty()));
 
     Json(NodeHistory {
         node_id: node,
@@ -316,6 +315,7 @@ async fn dashboard_page() -> Html<&'static str> {
 
 fn init_host_db(path: &Path) -> Result<()> {
     let conn = open_db(path)?;
+
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS samples(
@@ -328,7 +328,13 @@ fn init_host_db(path: &Path) -> Result<()> {
             internet_targets_ok INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (node_id, seq)
         );
+        "#,
+    )?;
 
+    migrate_host_db(&conn)?;
+
+    conn.execute_batch(
+        r#"
         CREATE INDEX IF NOT EXISTS idx_samples_node_ts
         ON samples(node_id, ts_utc);
 
@@ -336,11 +342,13 @@ fn init_host_db(path: &Path) -> Result<()> {
         ON samples(ts_utc);
         "#,
     )?;
+
     Ok(())
 }
 
 fn init_agent_db(path: &Path) -> Result<()> {
     let conn = open_db(path)?;
+
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS pending(
@@ -360,6 +368,8 @@ fn init_agent_db(path: &Path) -> Result<()> {
         INSERT OR IGNORE INTO meta(key, value) VALUES ('next_seq', '1');
         "#,
     )?;
+
+    migrate_agent_db(&conn)?;
     Ok(())
 }
 
@@ -369,6 +379,83 @@ fn open_db(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.busy_timeout(Duration::from_secs(3))?;
     Ok(conn)
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
+    let rows = stmt.query_map([], |row| {
+        let name: String = row.get(1)?;
+        Ok(name)
+    })?;
+
+    for row in rows {
+        if row? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_host_db(conn: &Connection) -> Result<()> {
+    let has_ts_utc = column_exists(conn, "samples", "ts_utc")?;
+    if has_ts_utc {
+        return Ok(());
+    }
+
+    conn.execute_batch(
+        r#"
+        ALTER TABLE samples RENAME TO samples_old;
+
+        CREATE TABLE samples(
+            node_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            ts_utc TEXT NOT NULL,
+            gateway TEXT NOT NULL,
+            local_ms INTEGER NULL,
+            internet_ms INTEGER NULL,
+            internet_targets_ok INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (node_id, seq)
+        );
+
+        INSERT INTO samples(node_id, seq, ts_utc, gateway, local_ms, internet_ms, internet_targets_ok)
+        SELECT node_id, seq, ts, gateway, local_ms, internet_ms, 0
+        FROM samples_old;
+
+        DROP TABLE samples_old;
+        "#,
+    )?;
+
+    Ok(())
+}
+
+fn migrate_agent_db(conn: &Connection) -> Result<()> {
+    let has_ts_utc = column_exists(conn, "pending", "ts_utc")?;
+    if has_ts_utc {
+        return Ok(());
+    }
+
+    conn.execute_batch(
+        r#"
+        ALTER TABLE pending RENAME TO pending_old;
+
+        CREATE TABLE pending(
+            seq INTEGER PRIMARY KEY,
+            ts_utc TEXT NOT NULL,
+            gateway TEXT NOT NULL,
+            local_ms INTEGER NULL,
+            internet_ms INTEGER NULL,
+            internet_targets_ok INTEGER NOT NULL DEFAULT 0
+        );
+
+        INSERT INTO pending(seq, ts_utc, gateway, local_ms, internet_ms, internet_targets_ok)
+        SELECT seq, ts, gateway, local_ms, internet_ms, 0
+        FROM pending_old;
+
+        DROP TABLE pending_old;
+        "#,
+    )?;
+
+    Ok(())
 }
 
 fn insert_host_batch(path: &Path, node: &str, batch: &[Sample]) -> Result<i64> {
@@ -583,9 +670,7 @@ async fn self_monitor(db: PathBuf, interval: Duration) {
             Ok(())
         })();
 
-        if result.is_err() {
-            // keep loop alive
-        }
+        if result.is_err() {}
 
         sleep(interval).await;
     }
@@ -766,10 +851,10 @@ fn parse_ping_ms(text: &str) -> Option<i64> {
         .or_else(|| lower.find("time<"))
         .or_else(|| lower.find("time "))?;
 
-    let after = if &lower[idx..idx + 4.min(lower.len() - idx)] == "time" {
-        &lower[idx + 4..]
-    } else {
+    let after = if lower[idx..].starts_with("time=") || lower[idx..].starts_with("time<") {
         &lower[idx + 5..]
+    } else {
+        &lower[idx + 4..]
     };
 
     let mut num = String::new();
@@ -993,7 +1078,6 @@ button { cursor: pointer; }
 .badge.warn { background: var(--warn); color: #111827; }
 .badge.bad { background: var(--bad); }
 .badge.info { background: var(--info); color: #111827; }
-
 .muted {
     color: var(--muted);
 }
@@ -1004,6 +1088,11 @@ button { cursor: pointer; }
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 12px;
+}
+@media (max-width: 1100px) {
+    .grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
 }
 @media (max-width: 900px) {
     .grid {
@@ -1161,6 +1250,26 @@ canvas {
                 <div class="sub">Median of external targets</div>
             </div>
             <div class="metric">
+                <div class="label">Local baseline</div>
+                <div class="value" id="baselineLocal">-</div>
+                <div class="sub">Robust moving baseline</div>
+            </div>
+            <div class="metric">
+                <div class="label">Internet baseline</div>
+                <div class="value" id="baselineInternet">-</div>
+                <div class="sub">Robust moving baseline</div>
+            </div>
+            <div class="metric">
+                <div class="label">Local delta</div>
+                <div class="value" id="baselineDeltaLocal">-</div>
+                <div class="sub">Current minus local baseline</div>
+            </div>
+            <div class="metric">
+                <div class="label">Internet delta</div>
+                <div class="value" id="baselineDeltaInternet">-</div>
+                <div class="sub">Current minus internet baseline</div>
+            </div>
+            <div class="metric">
                 <div class="label">Local loss</div>
                 <div class="value" id="localLoss">-</div>
                 <div class="sub">Over selected range</div>
@@ -1195,7 +1304,7 @@ canvas {
         <div class="card">
             <div class="header-row">
                 <h3>Latency history</h3>
-                <span class="footer-note">Gaps indicate packet loss / no response</span>
+                <span class="footer-note">Baselines are robust rolling medians with clipped drift, so spikes move them slowly</span>
             </div>
             <canvas id="historyChart" height="110"></canvas>
         </div>
@@ -1225,9 +1334,16 @@ let chart = null;
 let summaries = [];
 let selectedNode = null;
 let refreshTimer = null;
+const nodeDomMap = new Map();
 
 function fmtMs(v) {
     return v === null || v === undefined ? "-" : `${Math.round(v)} ms`;
+}
+
+function fmtSignedMs(v) {
+    if (v === null || v === undefined) return "-";
+    const rounded = Math.round(v);
+    return `${rounded >= 0 ? "+" : ""}${rounded} ms`;
 }
 
 function fmtPct(v) {
@@ -1253,10 +1369,7 @@ function badgeClass(status) {
     if (!status) return "info";
     if (status === "OK") return "ok";
     if (status === "DELAYED") return "info";
-    if (
-        status.includes("DEGRADED") ||
-        status.includes("PARTIAL")
-    ) return "warn";
+    if (status.includes("DEGRADED") || status.includes("PARTIAL")) return "warn";
     return "bad";
 }
 
@@ -1292,6 +1405,39 @@ async function loadNodes() {
     summaries = await res.json();
 }
 
+function createOrUpdateNodeElement(node) {
+    let el = nodeDomMap.get(node.node_id);
+    if (!el) {
+        el = document.createElement("div");
+        el.className = "node-item";
+        el.addEventListener("click", async () => {
+            selectedNode = node.node_id;
+            renderNodeList();
+            updateSummaryCard(node.node_id);
+            await loadHistory(node.node_id);
+        });
+        nodeDomMap.set(node.node_id, el);
+    }
+
+    el.classList.toggle("active", node.node_id === selectedNode);
+    el.innerHTML = `
+        <div class="node-top">
+            <div class="node-title">${escapeHtml(node.node_id)}</div>
+            <span class="badge ${badgeClass(node.status)}">${escapeHtml(node.status)}</span>
+        </div>
+        <div class="small muted" style="margin-top: 8px;">
+            Last seen: ${escapeHtml(fmtDate(node.last_seen_utc))}
+        </div>
+        <div class="small muted" style="margin-top: 4px;">
+            Local: ${escapeHtml(fmtMs(node.local_current))} · Internet: ${escapeHtml(fmtMs(node.internet_current))}
+        </div>
+        <div class="small muted" style="margin-top: 4px;">
+            5m loss: local ${escapeHtml(fmtPct(node.local_loss_pct_5m))} · internet ${escapeHtml(fmtPct(node.internet_loss_pct_5m))}
+        </div>
+    `;
+    return el;
+}
+
 function renderNodeList() {
     const wrap = document.getElementById("nodeList");
     const onlyBad = document.getElementById("onlyBadToggle").checked;
@@ -1305,32 +1451,27 @@ function renderNodeList() {
         selectedNode = filtered[0]?.node_id ?? null;
     }
 
-    wrap.innerHTML = "";
-    for (const n of filtered) {
-        const div = document.createElement("div");
-        div.className = `node-item ${n.node_id === selectedNode ? "active" : ""}`;
-        div.innerHTML = `
-            <div class="node-top">
-                <div class="node-title">${escapeHtml(n.node_id)}</div>
-                <span class="badge ${badgeClass(n.status)}">${escapeHtml(n.status)}</span>
-            </div>
-            <div class="small muted" style="margin-top: 8px;">
-                Last seen: ${escapeHtml(fmtDate(n.last_seen_utc))}
-            </div>
-            <div class="small muted" style="margin-top: 4px;">
-                Local: ${escapeHtml(fmtMs(n.local_current))} · Internet: ${escapeHtml(fmtMs(n.internet_current))}
-            </div>
-            <div class="small muted" style="margin-top: 4px;">
-                5m loss: local ${escapeHtml(fmtPct(n.local_loss_pct_5m))} · internet ${escapeHtml(fmtPct(n.internet_loss_pct_5m))}
-            </div>
-        `;
-        div.addEventListener("click", async () => {
-            selectedNode = n.node_id;
-            renderNodeList();
-            updateSummaryCard(n.node_id);
-            await loadHistory(n.node_id);
-        });
-        wrap.appendChild(div);
+    const visibleIds = new Set(filtered.map(n => n.node_id));
+
+    for (const [nodeId, el] of nodeDomMap.entries()) {
+        if (!visibleIds.has(nodeId) && el.parentElement === wrap) {
+            wrap.removeChild(el);
+        }
+    }
+
+    filtered.forEach((node, index) => {
+        const el = createOrUpdateNodeElement(node);
+        const currentChild = wrap.children[index];
+        if (currentChild !== el) {
+            wrap.insertBefore(el, currentChild || null);
+        }
+    });
+
+    for (const node of filtered) {
+        const el = nodeDomMap.get(node.node_id);
+        if (el) {
+            el.classList.toggle("active", node.node_id === selectedNode);
+        }
     }
 }
 
@@ -1360,6 +1501,172 @@ function updateSummaryCard(nodeId) {
     document.getElementById("p95Internet").textContent = fmtMs(s.p95_internet_ms_5m);
 }
 
+function median(values) {
+    const xs = values
+        .filter(v => v !== null && v !== undefined && Number.isFinite(v))
+        .slice()
+        .sort((a, b) => a - b);
+
+    if (xs.length === 0) return null;
+
+    const mid = Math.floor(xs.length / 2);
+    return xs.length % 2 === 0 ? (xs[mid - 1] + xs[mid]) / 2 : xs[mid];
+}
+
+function robustMovingBaseline(values) {
+    const validCount = values.filter(v => v !== null && v !== undefined).length;
+    if (validCount === 0) {
+        return values.map(() => null);
+    }
+
+    const windowSize =
+        values.length >= 240 ? 61 :
+        values.length >= 120 ? 41 :
+        values.length >= 60 ? 31 :
+        15;
+
+    const out = [];
+    let baseline = null;
+
+    for (let i = 0; i < values.length; i++) {
+        const start = Math.max(0, i - windowSize + 1);
+        const window = values.slice(start, i + 1).filter(v => v !== null && v !== undefined);
+        const med = median(window);
+
+        if (med === null) {
+            out.push(baseline === null ? null : Math.round(baseline));
+            continue;
+        }
+
+        if (baseline === null) {
+            baseline = med;
+            out.push(Math.round(baseline));
+            continue;
+        }
+
+        const deviations = window.map(v => Math.abs(v - med));
+        const mad = median(deviations) ?? 0;
+        const robustScale = Math.max(2, mad * 1.4826, med * 0.08);
+        const desired = med;
+        const diff = desired - baseline;
+        const maxStep = Math.max(1, robustScale * 0.35);
+
+        if (Math.abs(diff) <= maxStep) {
+            baseline = desired;
+        } else {
+            baseline += Math.sign(diff) * maxStep;
+        }
+
+        out.push(Math.round(baseline));
+    }
+
+    return out;
+}
+
+function renderOrUpdateChart(labels, local, internet, localBaseline, internetBaseline) {
+    const ctx = document.getElementById("historyChart").getContext("2d");
+
+    if (!chart) {
+        chart = new Chart(ctx, {
+            type: "line",
+            data: {
+                labels,
+                datasets: [
+                    {
+                        label: "Local latency",
+                        data: local,
+                        borderColor: "#60a5fa",
+                        pointRadius: 0,
+                        spanGaps: false,
+                        tension: 0.15
+                    },
+                    {
+                        label: "Internet latency",
+                        data: internet,
+                        borderColor: "#34d399",
+                        pointRadius: 0,
+                        spanGaps: false,
+                        tension: 0.15
+                    },
+                    {
+                        label: "Local baseline",
+                        data: localBaseline,
+                        borderColor: "#c084fc",
+                        borderDash: [8, 6],
+                        pointRadius: 0,
+                        spanGaps: true,
+                        tension: 0.12
+                    },
+                    {
+                        label: "Internet baseline",
+                        data: internetBaseline,
+                        borderColor: "#f59e0b",
+                        borderDash: [8, 6],
+                        pointRadius: 0,
+                        spanGaps: true,
+                        tension: 0.12
+                    }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: true,
+                animation: false,
+                interaction: { mode: "index", intersect: false },
+                scales: {
+                    y: {
+                        beginAtZero: true,
+                        ticks: { color: "#d1d5db" },
+                        grid: { color: "#263147" }
+                    },
+                    x: {
+                        ticks: { color: "#d1d5db", maxTicksLimit: 10 },
+                        grid: { color: "#263147" }
+                    }
+                },
+                plugins: {
+                    legend: {
+                        labels: { color: "#f3f4f6" }
+                    }
+                }
+            }
+        });
+        return;
+    }
+
+    chart.data.labels = labels;
+    chart.data.datasets[0].data = local;
+    chart.data.datasets[1].data = internet;
+    chart.data.datasets[2].data = localBaseline;
+    chart.data.datasets[3].data = internetBaseline;
+    chart.update("none");
+}
+
+function updateStateTable(stateCounts) {
+    const stateBody = document.getElementById("stateTableBody");
+    stateBody.innerHTML = "";
+    const states = Object.entries(stateCounts || {}).sort((a, b) => b[1] - a[1]);
+    for (const [state, count] of states) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>${escapeHtml(state)}</td><td>${count}</td>`;
+        stateBody.appendChild(tr);
+    }
+}
+
+function latestValue(arr) {
+    return arr.length ? arr[arr.length - 1] : null;
+}
+
+function delta(current, baseline) {
+    if (
+        current === null || current === undefined ||
+        baseline === null || baseline === undefined
+    ) {
+        return null;
+    }
+    return current - baseline;
+}
+
 async function loadHistory(nodeId) {
     const rangeSecs = document.getElementById("rangeSelect").value;
     const res = await fetch(`/api/history/${encodeURIComponent(nodeId)}?range_secs=${encodeURIComponent(rangeSecs)}`);
@@ -1370,56 +1677,10 @@ async function loadHistory(nodeId) {
     const labels = data.map(d => new Date(d.ts_utc).toLocaleTimeString());
     const local = data.map(d => d.local_ms);
     const internet = data.map(d => d.internet_ms);
+    const localBaseline = robustMovingBaseline(local);
+    const internetBaseline = robustMovingBaseline(internet);
 
-    const ctx = document.getElementById("historyChart").getContext("2d");
-    if (chart) chart.destroy();
-
-    chart = new Chart(ctx, {
-        type: "line",
-        data: {
-            labels,
-            datasets: [
-                {
-                    label: "Local latency",
-                    data: local,
-                    borderColor: "#60a5fa",
-                    pointRadius: 0,
-                    spanGaps: false,
-                    tension: 0.15
-                },
-                {
-                    label: "Internet latency",
-                    data: internet,
-                    borderColor: "#34d399",
-                    pointRadius: 0,
-                    spanGaps: false,
-                    tension: 0.15
-                }
-            ]
-        },
-        options: {
-            responsive: true,
-            maintainAspectRatio: true,
-            animation: false,
-            interaction: { mode: "index", intersect: false },
-            scales: {
-                y: {
-                    beginAtZero: true,
-                    ticks: { color: "#d1d5db" },
-                    grid: { color: "#263147" }
-                },
-                x: {
-                    ticks: { color: "#d1d5db", maxTicksLimit: 10 },
-                    grid: { color: "#263147" }
-                }
-            },
-            plugins: {
-                legend: {
-                    labels: { color: "#f3f4f6" }
-                }
-            }
-        }
-    });
+    renderOrUpdateChart(labels, local, internet, localBaseline, internetBaseline);
 
     document.getElementById("localLoss").textContent = fmtPct(metrics.local_loss_pct);
     document.getElementById("internetLoss").textContent = fmtPct(metrics.internet_loss_pct);
@@ -1428,14 +1689,17 @@ async function loadHistory(nodeId) {
     document.getElementById("p95Local").textContent = fmtMs(metrics.p95_local_ms);
     document.getElementById("p95Internet").textContent = fmtMs(metrics.p95_internet_ms);
 
-    const stateBody = document.getElementById("stateTableBody");
-    stateBody.innerHTML = "";
-    const states = Object.entries(metrics.state_counts || {}).sort((a, b) => b[1] - a[1]);
-    for (const [state, count] of states) {
-        const tr = document.createElement("tr");
-        tr.innerHTML = `<td>${escapeHtml(state)}</td><td>${count}</td>`;
-        stateBody.appendChild(tr);
-    }
+    const currentLocal = latestValue(local);
+    const currentInternet = latestValue(internet);
+    const currentLocalBaseline = latestValue(localBaseline);
+    const currentInternetBaseline = latestValue(internetBaseline);
+
+    document.getElementById("baselineLocal").textContent = fmtMs(currentLocalBaseline);
+    document.getElementById("baselineInternet").textContent = fmtMs(currentInternetBaseline);
+    document.getElementById("baselineDeltaLocal").textContent = fmtSignedMs(delta(currentLocal, currentLocalBaseline));
+    document.getElementById("baselineDeltaInternet").textContent = fmtSignedMs(delta(currentInternet, currentInternetBaseline));
+
+    updateStateTable(metrics.state_counts || {});
 }
 
 async function refreshAll() {
